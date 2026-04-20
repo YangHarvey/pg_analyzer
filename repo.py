@@ -1,8 +1,8 @@
-"""将热点结果写入 hotspot_fields 表。"""
+"""将热点结果与 Cost Model 决策结果写入数据库。"""
 
 from typing import List
 
-from models import HotspotField
+from models import FieldDecision, HotspotField
 
 
 def save_hotspots(conn, hotspots: List[HotspotField]) -> None:
@@ -27,6 +27,38 @@ def save_hotspots(conn, hotspots: List[HotspotField]) -> None:
                     h.avg_exec_time,
                     h.score,
                     h.status,
+                ),
+            )
+    conn.commit()
+
+
+def save_decisions(conn, decisions: List[FieldDecision]) -> None:
+    """覆盖写入 Cost Model 决策结果。"""
+    with conn.cursor() as cur:
+        cur.execute("TRUNCATE field_decisions;")
+        for d in decisions:
+            cur.execute(
+                """
+                INSERT INTO field_decisions (
+                    table_name, base_column, field_path,
+                    total_calls, avg_exec_time_ms,
+                    write_rate, presence_rate, row_count,
+                    alpha, saved_cost, maintenance_cost, net_benefit,
+                    decision, reason
+                ) VALUES (
+                    %s, %s, %s,
+                    %s, %s,
+                    %s, %s, %s,
+                    %s, %s, %s, %s,
+                    %s, %s
+                );
+                """,
+                (
+                    d.table_name, d.base_column, d.field_path,
+                    d.total_calls, d.avg_exec_time_ms,
+                    d.write_rate, d.presence_rate, d.row_count,
+                    d.alpha, d.saved_cost, d.maintenance_cost, d.net_benefit,
+                    d.decision, d.reason,
                 ),
             )
     conn.commit()

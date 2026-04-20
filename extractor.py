@@ -23,6 +23,14 @@ _JSONB_EXTRACT = re.compile(
     re.IGNORECASE,
 )
 
+# containment 运算符 @>（JSONB 包含匹配）
+_CONTAINMENT_OP = re.compile(r"@>")
+
+
+def _has_containment(sql: str) -> bool:
+    """SQL 是否包含 @> 运算符。用于 α 估计分层。"""
+    return bool(_CONTAINMENT_OP.search(sql))
+
 
 def _parse_chain_to_path(chain: str) -> Optional[str]:
     """将 -> / ->> / #>> / #> 链转为 dot 路径，如 customer.city。"""
@@ -192,12 +200,14 @@ def extract_field_accesses(sql: str, queryid: int = 0) -> List[FieldAccess]:
     """
     提取 JSONB 字段访问，统一为 table / base_column / dot 路径。
     支持：->、->>、#>、#>>、jsonb_extract_path_text(...)。
-    优先用 pglast 解析（与正则互补）；解析失败时仍走正则以兼容非常规文本。
+    同时识别 @> 运算符（写入 has_containment），用于 Cost Model 的 α 估计。
     """
     try:
         parse_sql(sql)
     except Exception:
         pass
+
+    has_ct = _has_containment(sql)
     table_name = _default_table_name(sql)
     seen: Set[Tuple[str, str, str]] = set()
     out: List[FieldAccess] = []
@@ -207,6 +217,12 @@ def extract_field_accesses(sql: str, queryid: int = 0) -> List[FieldAccess]:
     if hint:
         path = hint.group(1)
         base_col = _base_column_from_sql(sql)
+        # containment 场景下 info 列通常不会出现在 -> 链中，这里用更宽松的兜底
+        if base_col == "info" and not re.search(
+            r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:->|#>>|#>|->>)", sql
+        ):
+            # SQL 中没有 -> 链（纯 @> 场景），强行用 "info" 作为 base_column
+            base_col = "info"
         loc = _location_hint_sql(sql)
         key = (base_col.lower(), path.lower(), loc)
         if key not in seen:
@@ -218,6 +234,7 @@ def extract_field_accesses(sql: str, queryid: int = 0) -> List[FieldAccess]:
                     base_column=base_col,
                     field_path=path,
                     location=loc,
+                    has_containment=has_ct,
                 )
             )
         return out
@@ -240,6 +257,7 @@ def extract_field_accesses(sql: str, queryid: int = 0) -> List[FieldAccess]:
                 base_column=base,
                 field_path=path,
                 location=loc,
+                has_containment=has_ct,
             )
         )
 
@@ -261,6 +279,7 @@ def extract_field_accesses(sql: str, queryid: int = 0) -> List[FieldAccess]:
                 base_column=base,
                 field_path=path,
                 location=loc,
+                has_containment=has_ct,
             )
         )
 
