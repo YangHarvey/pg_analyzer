@@ -1,836 +1,627 @@
-"""
-入口：demo（造数 + workload + 分析）与 analyze（仅基于 pg_stat_statements 分析）。
+"""PostgreSQL 异构索引自动推荐系统统一 CLI 入口。
 
-Analyze 流程：
-  1. 拉取 pg_stat_statements → QueryStat 列表
-  2. 从每条 SQL 提取 FieldAccess（含 has_containment、operator）
-  3. 聚合得到 HotspotField（写入 hotspot_fields 表）
-  4. 对每张相关表拉取写统计；对每个字段估计出现率
-  5. Cost Model 计算 FieldDecision + 索引推荐（写入 field_decisions 表）
-  6. 输出索引推荐报告
+子命令：
+  python main.py recommend   运行 6 步异构索引推荐（支持导出 DDL / 自动执行 / JSON 报告）
+  python main.py evaluate    一键端到端验收：无索引基线 -> 推荐并真实物化索引 -> 延迟实测与 <1s 校验
 """
 
 import argparse
+import json
+import statistics
+import sys
+import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
-from calibrator import MultiFidelityCalibrator, apply_method_corrections
-from candidate_gen import CandidateGenerator
-from catalog import load_table_stats
-from collector import fetch_query_stats
-from config import Config
-from cost_model import compute_decisions
-from db import get_conn
-from demo import (
-    bench_row_count,
-    ensure_bench_table,
-    reset_pg_stat,
-    run_workload,
+from pg_advisor import (
+    Config,
+    RecommendationBundle,
+    get_conn,
+    load_workload_from_pgss,
+    load_workload_from_sql_file,
+    recommend_indexes,
 )
-from extractor import (
-    extract_field_accesses,
-    extract_predicates,
-    extract_tables_from_sql,
+from pg_advisor.extractor import extract_tables_from_sql
+
+
+DEFAULT_WORKLOAD_PATH = (
+    Path(__file__).resolve().parent / "benchmark" / "materials_bench_workload_selected.sql"
 )
-from index_advisor import generate_column_ddl, generate_ddl, generate_ddl_jsonb
-from models import (
-    BenefitEstimate,
-    CalibrationResult,
-    FieldAccess,
-    FieldDecision,
-    HotspotField,
-    IndexCandidate,
-    MultiDimCost,
-    Predicate,
-    QueryStat,
-    SelectionResult,
-    WorkloadQuery,
-    WorkloadWriteProfile,
-    WriteStats,
-)
-from presence import estimate_presence_rate
-from proxy_estimator import TypeAwareProxyEstimator
-from relevance import RelevanceMatrix, build_relevance_matrix
-from repo import save_decisions, save_hotspots
-from sampler import SampleSandbox
-from scorer import aggregate, to_hotspot_fields
-from selector import GreedyIndexSelector, build_write_profiles, estimate_multidim_costs
-from whatif import HypoPGWhatIfEstimator
-from workload import load_workload_from_pgss, load_workload_from_sql_file
-from writeload import fetch_write_stats
 
 
-FieldKey = Tuple[str, str, str]  # (table, base_column, field_path)
+# ======================== 报告格式化与导出 ========================
 
 
-def _apply_schema(conn) -> None:
-    """执行 schema.sql（扩展与结果表）。"""
-    schema_path = Path(__file__).resolve().parent / "schema.sql"
-    sql_text = schema_path.read_text(encoding="utf-8")
-    with conn.cursor() as cur:
-        cur.execute(sql_text)
-    conn.commit()
+def _am_label(cand) -> str:
+    tag = cand.access_method.upper()
+    if cand.opclass:
+        tag += f"/{cand.opclass}"
+    elif cand.partial_predicate:
+        tag += "/PARTIAL"
+    return tag
 
 
-def _print_hotspots(rows: List[HotspotField], topk: int) -> None:
-    print("\n[Hotspots]")
-    if not rows:
-        print("  (空)")
-        return
-    for h in rows[:topk]:
-        if h.field_path:
-            label = f"{h.table_name}.{h.base_column}.{h.field_path}"
-        else:
-            label = f"{h.table_name}.{h.base_column}"
-        print(
-            f"  {label:40s}  calls={h.total_calls:<6d}  "
-            f"score={h.score:.4f}  op={h.operator:4s}  {h.status}"
-        )
-
-
-def _generate_ddl_for_decision(d: FieldDecision) -> str:
-    """顶层列走列索引；嵌套路径走复合类型或 JSONB 表达式索引。"""
-    if not d.field_path:
-        return generate_column_ddl(
-            d.table_name, d.base_column, d.index_type, d.operator, d.field_type
-        )
-    if d.operator in ('@>', '&&', '<@', '?', '?|', '?&', '@?'):
-        return generate_ddl_jsonb(d.table_name, d.base_column, d.field_path, d.index_type)
-    return generate_ddl(
-        d.table_name, d.base_column, d.field_path, d.index_type, d.operator
-    )
-
-
-def _lookup_column_type(conn, table_name: str, column_name: str) -> str:
-    """读取顶层列的 format_type，供索引类型决策使用。"""
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT format_type(a.atttypid, a.atttypmod)
-            FROM pg_attribute a
-            JOIN pg_class c ON c.oid = a.attrelid
-            JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE c.relname = %s
-              AND a.attname = %s
-              AND a.attnum > 0
-              AND NOT a.attisdropped
-              AND n.nspname = 'public'
-            LIMIT 1
-            """,
-            (table_name, column_name),
-        )
-        row = cur.fetchone()
-    return row[0] if row and row[0] else ""
-
-
-def _fill_column_types(conn, hotspots: List[HotspotField]) -> None:
-    """给顶层列（以及 JSONB 列上的路径）补上静态类型。"""
-    cache: Dict[Tuple[str, str], str] = {}
-    for h in hotspots:
-        key = (h.table_name, h.base_column)
-        if key not in cache:
-            cache[key] = _lookup_column_type(conn, h.table_name, h.base_column)
-        col_type = cache[key]
-        if not col_type:
-            continue
-        if not h.field_path or col_type.lower().startswith("json"):
-            h.field_type = col_type
-
-
-def _print_index_report(decisions: List[FieldDecision]) -> None:
-    """输出复合类型自适应索引推荐报告。"""
-    recommended = [d for d in decisions if d.decision == "create_index"]
-    skipped = [d for d in decisions if d.decision == "skip" and d.net_benefit is not None]
-
-    total_paths = len(decisions)
-    total_recommended = len(recommended)
-
-    print("\n" + "=" * 60)
-    print("  复合类型自适应索引推荐报告")
-    print("=" * 60)
-    print(f"\n候选路径: {total_paths} | 推荐索引: {total_recommended}")
-    print()
-
-    # 推荐索引
-    for i, d in enumerate(recommended, 1):
-        idx_label = d.index_type.upper()
-        type_str = f" ({d.field_type})" if d.field_type else ""
-        if d.field_path:
-            path_label = f"{d.table_name}.({d.base_column}).{d.field_path}{type_str}"
-        else:
-            path_label = f"{d.table_name}.{d.base_column}{type_str}"
-        ddl = _generate_ddl_for_decision(d)
-        d.ddl = ddl
-
-        print(f"#{i} [{idx_label}] {path_label}")
-        print(f"   频次: {d.total_calls} | 净收益: +{d.net_benefit:.0f}ms | α: {d.alpha:.2f}")
-        print(f"   → {ddl}")
-        print()
-
-    # 跳过的路径
-    if skipped:
-        # 只显示净收益为负的跳过项
-        negative = [d for d in skipped if d.net_benefit <= 0]
-        if negative:
-            print("跳过 (净收益为负):")
-            for d in negative[:5]:
-                if d.field_path:
-                    label = f"({d.base_column}).{d.field_path}"
-                else:
-                    label = d.base_column
-                print(f"   - {label} — 索引维护成本高于查询收益")
-            print()
-
-
-def _print_decisions(rows: List[FieldDecision], topk: int) -> None:
-    """详细决策输出（调试用）。"""
-    print("\n[Decisions - Detail]")
-    if not rows:
-        print("  (空)")
-        return
-    for d in rows[:topk]:
-        if d.field_path:
-            label = f"{d.table_name}.{d.base_column}.{d.field_path}"
-        else:
-            label = f"{d.table_name}.{d.base_column}"
-        print(
-            f"  {label:40s}  "
-            f"α={d.alpha:.2f}  "
-            f"saved={d.saved_cost:8.1f}ms  "
-            f"maint={d.maintenance_cost:7.1f}ms  "
-            f"net={d.net_benefit:+9.1f}  "
-            f"idx={d.index_type:5s}  "
-            f"→ {d.decision}"
-        )
-        print(f"      reason: {d.reason}")
-
-
-def _group_accesses(
-    stats: List[QueryStat],
-) -> Tuple[List[FieldAccess], Dict[FieldKey, List[FieldAccess]]]:
-    """从所有 SQL 抽取 FieldAccess，并按字段 key 分组。"""
-    all_accesses: List[FieldAccess] = []
-    grouped: Dict[FieldKey, List[FieldAccess]] = defaultdict(list)
-    for s in stats:
-        for acc in extract_field_accesses(s.query, s.queryid):
-            all_accesses.append(acc)
-            grouped[(acc.table_name, acc.base_column, acc.field_path)].append(acc)
-    return all_accesses, grouped
-
-
-def _collect_write_stats(
-    conn, hotspots: List[HotspotField]
-) -> Dict[str, WriteStats]:
-    """对 hotspot 涉及的每张表拉取写统计（去重）。"""
-    tables = {h.table_name for h in hotspots}
-    out: Dict[str, WriteStats] = {}
-    for t in tables:
-        ws = fetch_write_stats(conn, t)
-        if ws is not None:
-            out[t] = ws
-    return out
-
-
-def _collect_presence(
-    conn, hotspots: List[HotspotField]
-) -> Dict[FieldKey, float]:
-    """对每个 hotspot 字段估计出现率。"""
-    out: Dict[FieldKey, float] = {}
-    for h in hotspots:
-        key = (h.table_name, h.base_column, h.field_path)
-        if key in out:
-            continue
-        rate = estimate_presence_rate(
-            conn, h.table_name, h.base_column, h.field_path
-        )
-        out[key] = rate
-    return out
-
-
-def run_analyze(conn, topk: int) -> None:
-    """端到端分析：hotspot 识别 + Cost Model 决策 + 索引推荐。"""
-    # 1. pg_stat_statements
-    stats = fetch_query_stats(conn)
-    stats_by_queryid = {s.queryid: s for s in stats}
-
-    # 2. 抽取 FieldAccess
-    _, accesses_by_field = _group_accesses(stats)
-
-    # 3. Hotspot 聚合（复用已有逻辑）
-    flat_accesses = [a for lst in accesses_by_field.values() for a in lst]
-    groups = aggregate(flat_accesses, stats_by_queryid)
-    hotspots = to_hotspot_fields(groups)
-    save_hotspots(conn, hotspots)
-    _print_hotspots(hotspots, topk)
-
-    if not hotspots:
-        print("\n[Cost Model] 无 hotspot，跳过决策。")
-        return
-
-    # 4. 列类型 + 写统计 + 出现率
-    _fill_column_types(conn, hotspots)
-    write_stats_by_table = _collect_write_stats(conn, hotspots)
-    presence_by_field = _collect_presence(conn, hotspots)
-
-    # 5. Cost Model + 索引推荐
-    decisions = compute_decisions(
-        hotspots=hotspots,
-        accesses_by_field=accesses_by_field,
-        stats_by_queryid=stats_by_queryid,
-        write_stats_by_table=write_stats_by_table,
-        presence_by_field=presence_by_field,
-        cfg=Config.CostModel,
-    )
-
-    # 为推荐的索引生成 DDL
-    for d in decisions:
-        if d.decision == "create_index":
-            d.ddl = _generate_ddl_for_decision(d)
-
-    save_decisions(conn, decisions)
-
-    # 6. 输出报告
-    _print_index_report(decisions)
-    _print_decisions(decisions, topk)
-
-
-def cmd_demo(args: argparse.Namespace) -> None:
-    """确认 materials_bench_v3 已有数据 → 跑 v3 workload → 分析并推荐索引。"""
-    conn = get_conn()
-    try:
-        _apply_schema(conn)
-        print("\n[1/4] 检查 materials_bench_v3 ...")
-        ensure_bench_table(conn)
-        rows = bench_row_count(conn)
-        print(f"  ✓ {Config.BENCH_TABLE} 约 {rows} 行")
-        if rows <= 0:
-            raise SystemExit(
-                "materials_bench_v3 是空表。请先按 benchmark/README.md 用 "
-                "materials_bench_data_v3_gen.py --rows 10000000 --seed 0.42 生成数据。"
-            )
-        reset_pg_stat(conn)
-        print("[2/4] 执行 materials_bench_v3 workload ...")
-        run_workload(conn, repeats=args.repeats)
-        print("[3/4] 分析与索引推荐...")
-        run_analyze(conn, args.topk)
-        print("[4/4] 完成")
-    finally:
-        conn.close()
-
-
-def _format_mb(num_bytes: int) -> str:
-    if num_bytes <= 0:
-        return "-"
-    return f"{num_bytes / (1024 * 1024):.1f} MB"
-
-
-def _print_phase2_report(
-    queries: List[WorkloadQuery],
-    candidates: List[IndexCandidate],
-    matrix: RelevanceMatrix,
-    estimates_by_cid: Dict[str, List[BenefitEstimate]],
-    calibration: Optional[CalibrationResult],
-    topk: int,
-) -> None:
-    """输出 Phase 1 + Phase 2 统一尺度异构索引评估与校准报告。"""
-    q_by_id = {q.qid: q for q in queries}
-    by_am: Dict[str, int] = defaultdict(int)
-    for c in candidates:
-        by_am[c.access_method.upper()] += 1
-
-    whatif_cands = [c for c in candidates if c.supported_by_what_if]
-    proxy_cands = [c for c in candidates if not c.supported_by_what_if]
-
-    print("\n" + "=" * 78)
-    print("  异构索引推荐评估报告 (Phase 1+2: 分流估计 + 访问方法校正 G_t + 采样校准 δ_t)")
-    print("=" * 78)
-    am_summary = ", ".join(f"{am}={cnt}" for am, cnt in sorted(by_am.items()))
-    print(f"查询数: {len(queries)} | 候选索引: {len(candidates)} ({am_summary})")
-    print(f"通道分流: What-if={len(whatif_cands)} | Proxy={len(proxy_cands)}")
-    print(
-        f"语义剪枝矩阵 A(i,q): 总对数={matrix.total_pairs} | "
-        f"保留={matrix.kept_pairs} | 剔除={matrix.pruned_pairs} "
-        f"(剪枝率 {matrix.pruning_ratio * 100:.1f}%)"
-    )
-
-    # 1. 多保真度采样校准系数 δ_t 与物化测量摘要
-    if calibration is not None:
-        srows_str = ", ".join(f"{t}={n}" for t, n in calibration.sample_rows_by_table.items())
-        print(f"\n[多保真度采样校准 δ_t = median(B_obs / B_hat)]  采样表: {srows_str or '-'}")
-        for am in sorted(calibration.delta_by_am.keys()):
-            delta = calibration.delta_by_am[am]
-            cnt = calibration.sample_count_by_am.get(am, 0)
-            note = f"samples={cnt}" if cnt > 0 else "无有效样本 → 兜底 δ=1.0"
-            print(f"  {am.upper():8s}  δ={delta:.6f}  ({note})")
-
-        if calibration.measurements:
-            print("\n[采样表物化实测明细 (top-k / 访问方法)]")
-            for cid, m in calibration.measurements.items():
-                if m.error:
-                    print(f"  - {cid} [{m.access_method.upper()}] 建索引失败: {m.error}")
-                    continue
-                q_obs_sum = sum(m.query_obs_benefits.values())
-                print(
-                    f"  - {cid} [{m.access_method.upper()}]  "
-                    f"B_obs≈{q_obs_sum:>8.1f}ms  "
-                    f"size≈{_format_mb(m.est_full_index_bytes):>9s}  "
-                    f"build≈{m.est_full_build_time_ms/1000.0:>5.1f}s  "
-                    f"write(ins/upd/del)={m.c_ins_ms:.3f}/{m.c_upd_ms:.3f}/{m.c_del_ms:.3f}ms/row"
-                )
-
-    # 2. 统一尺度异构候选总榜
-    unit = "ms" if calibration is not None else "cost"
-    rows = []
-    for c in candidates:
-        ests = estimates_by_cid.get(c.candidate_id, [])
-        raw_sum = sum(
-            e.raw_benefit * (q_by_id[e.qid].calls if e.qid in q_by_id else 1) for e in ests
-        )
-        corr_sum = sum(
-            e.corrected_benefit * (q_by_id[e.qid].calls if e.qid in q_by_id else 1) for e in ests
-        )
-        cal_sum = sum(
-            e.calibrated_benefit * (q_by_id[e.qid].calls if e.qid in q_by_id else 1) for e in ests
-        )
-        avg_rho = (
-            sum(e.correction_factor for e in ests) / len(ests) if ests else 1.0
-        )
-        delta = ests[0].calibration_delta if ests else 1.0
-        est_bytes = max((e.est_index_bytes for e in ests), default=0)
-        qids = [e.qid for e in ests if e.raw_benefit > 0] or [e.qid for e in ests]
-        ch = ests[0].channel if ests else ("what_if" if c.supported_by_what_if else "proxy")
-        rows.append((cal_sum, corr_sum, raw_sum, avg_rho, delta, est_bytes, ch, qids, c))
-
-    rows.sort(key=lambda x: (x[0], x[1]), reverse=True)
-
-    print(f"\n[统一尺度异构候选排名 (Top {min(topk, len(rows))}, 校准收益单位: {unit})]")
-    for rank, (cal_sum, corr_sum, raw_sum, avg_rho, delta, est_bytes, ch, qids, c) in enumerate(
-        rows[:topk], 1
-    ):
-        tag = c.access_method.upper()
-        if c.opclass:
-            tag += f"/{c.opclass}"
-        if c.partial_predicate:
-            tag += "/PARTIAL"
-        q_str = ",".join(qids) if qids else "-"
-        print(
-            f"  #{rank:<2d} [{tag:<22s}] ({ch:<7s})  "
-            f"B_tilde={cal_sum:>9.1f}{unit}  "
-            f"(B_raw={raw_sum:>10.0f}, ρ={avg_rho:.2f}, δ={delta:.5f})  "
-            f"size≈{_format_mb(est_bytes):>9s}  Q={q_str}"
-        )
-        print(f"       DDL: {c.ddl}")
-
-
-def _print_phase3_report(
-    queries: List[WorkloadQuery],
-    candidates: List[IndexCandidate],
-    matrix: RelevanceMatrix,
-    estimates_by_cid: Dict[str, List[BenefitEstimate]],
-    calibration: Optional[CalibrationResult],
-    costs_by_cid: Dict[str, MultiDimCost],
-    selection: SelectionResult,
-    write_profiles: Dict[str, WorkloadWriteProfile],
-    topk: int,
+def _print_recommendation_report(
+    bundle: RecommendationBundle,
     show_candidates: bool = False,
+    top_k: int = 30,
 ) -> None:
-    """输出完整 6 步端到端异构索引推荐报告。"""
-    q_by_id = {q.qid: q for q in queries}
-    by_am: Dict[str, int] = defaultdict(int)
-    for c in candidates:
-        by_am[c.access_method.upper()] += 1
-
-    whatif_cands = [c for c in candidates if c.supported_by_what_if]
-    proxy_cands = [c for c in candidates if not c.supported_by_what_if]
+    queries = bundle.queries
+    candidates = bundle.candidates
+    matrix = bundle.matrix
+    estimates_by_cid = bundle.estimates_by_cid
+    calibration = bundle.calibration
+    write_profiles = bundle.write_profiles
+    selection = bundle.selection
 
     print("\n" + "=" * 78)
-    print("  面向复杂数据类型的异构索引自动推荐报告 (Steps 1~6 完整闭环)")
+    print("  PostgreSQL 复杂数据类型异构索引自动推荐报告 (Steps 1~6)")
     print("=" * 78)
-    am_summary = ", ".join(f"{am}={cnt}" for am, cnt in sorted(by_am.items()))
+
+    am_counts: Dict[str, int] = defaultdict(int)
+    wi_cnt = 0
+    px_cnt = 0
+    for c in candidates:
+        am_counts[c.access_method.upper()] += 1
+        if c.supported_by_what_if:
+            wi_cnt += 1
+        else:
+            px_cnt += 1
+
+    am_summary = ", ".join(f"{k}={v}" for k, v in sorted(am_counts.items()))
     print(f"查询数: {len(queries)} | 候选索引: {len(candidates)} ({am_summary})")
-    print(f"通道分流: What-if={len(whatif_cands)} | Proxy={len(proxy_cands)}")
+    print(f"通道分流: What-if={wi_cnt} | Proxy={px_cnt}")
     print(
         f"语义剪枝矩阵 A(i,q): 总对数={matrix.total_pairs} | "
         f"保留={matrix.kept_pairs} | 剔除={matrix.pruned_pairs} "
         f"(剪枝率 {matrix.pruning_ratio * 100:.1f}%)"
     )
 
-    if write_profiles:
-        wp_parts = [
-            f"{t}(ins={w.lambda_ins:.0f}, upd={w.lambda_upd:.0f}, del={w.lambda_del:.0f})"
-            for t, w in sorted(write_profiles.items())
-        ]
-        print(f"写负载 Profile: {', '.join(wp_parts)}")
+    wp_parts = [
+        f"{t}(ins={wp.lambda_ins:.0f}, upd={wp.lambda_upd:.0f}, del={wp.lambda_del:.0f})"
+        for t, wp in sorted(write_profiles.items())
+    ]
+    print(f"写负载 Profile: {' | '.join(wp_parts)}")
 
-    # 1. 多保真度采样校准摘要
     if calibration is not None:
-        srows_str = ", ".join(f"{t}={n}" for t, n in calibration.sample_rows_by_table.items())
-        delta_str = " | ".join(
-            f"{am.upper()}:δ={calibration.delta_by_am[am]:.5f}(n={calibration.sample_count_by_am.get(am, 0)})"
-            for am in sorted(calibration.delta_by_am.keys())
+        delta_parts = [
+            f"{am.upper()}:δ={d:.5f}(n={calibration.sample_count_by_am.get(am, 0)})"
+            for am, d in sorted(calibration.delta_by_am.items())
+        ]
+        sample_info = ", ".join(
+            f"{t}={n}" for t, n in sorted(calibration.sample_rows_by_table.items())
         )
-        print(f"多保真度校准 [{srows_str or '-'}]: {delta_str}")
+        print(f"多保真度校准 [{sample_info}]: {' | '.join(delta_parts)}")
 
-    # 2. 最终推荐的异构索引集合（贪心选择结果）
-    score_mode = "Score_ratio=收益/(1+C_total)" if selection.strict_budget_mode else "Score=收益-C_total"
-    budget_str = (
-        f"存储预算≤{_format_mb(selection.storage_budget_bytes)}"
-        if selection.storage_budget_bytes is not None
-        else "无存储硬上限"
+    mode_str = (
+        "Score_ratio=收益/(1+C_total)"
+        if selection.strict_budget_mode
+        else "Score=收益-C_total"
     )
-    max_str = f", 数量≤{selection.max_indexes}" if selection.max_indexes is not None else ""
-    sel_by_am: Dict[str, int] = defaultdict(int)
-    for item in selection.selected:
-        sel_by_am[item.candidate.access_method.upper()] += 1
-    sel_am_str = ", ".join(f"{am}={cnt}" for am, cnt in sorted(sel_by_am.items())) or "无"
+    budget_parts = []
+    if selection.storage_budget_bytes is not None:
+        budget_parts.append(f"存储预算≤{selection.storage_budget_bytes / (1024 * 1024):.1f} MB")
+    if selection.max_indexes is not None:
+        budget_parts.append(f"数量≤{selection.max_indexes}")
+    budget_str = ", ".join(budget_parts) if budget_parts else "无存储硬上限"
+
+    sel_am_counts: Dict[str, int] = defaultdict(int)
+    for s in selection.selected:
+        sel_am_counts[s.candidate.access_method.upper()] += 1
+    sel_am_str = ", ".join(f"{k}={v}" for k, v in sorted(sel_am_counts.items()))
 
     print(
-        f"\n[最终推荐异构索引集合: {len(selection.selected)} 个 ({sel_am_str})]  "
-        f"模式: {score_mode} | 约束: {budget_str}{max_str}"
+        f"\n[最终推荐异构索引集合: {len(selection.selected)} 个"
+        + (f" ({sel_am_str})" if sel_am_str else "")
+        + f"]  模式: {mode_str} | 约束: {budget_str}"
     )
     print(
         f"汇总: 预计总读收益 +{selection.total_benefit_ms:.1f}ms | "
-        f"总存储 ≈{_format_mb(selection.total_storage_bytes)} | "
-        f"总构建 ≈{selection.total_build_time_ms/1000.0:.1f}s | "
-        f"总写维护 ≈{selection.total_maint_cost_ms:.1f}ms"
+        f"总存储 ≈{selection.total_storage_bytes / (1024 * 1024):.1f} MB | "
+        f"总构建 ≈{selection.total_build_time_ms / 1000.0:.1f}s | "
+        f"总写维护 ≈{selection.total_maint_cost_ms:.1f}ms\n"
     )
-    print()
 
     if not selection.selected:
-        print("  (当前约束与代价权重下无可推荐的正收益索引)")
+        print("  （当前约束与写负载下无正收益候选索引）")
     else:
-        for item in selection.selected:
-            c = item.candidate
-            cost = item.cost
-            tag = c.access_method.upper()
-            if c.opclass:
-                tag += f"/{c.opclass}"
-            if c.partial_predicate:
-                tag += "/PARTIAL"
-            score_label = f"ratio={item.score:.2f}" if selection.strict_budget_mode else f"score=+{item.score:.1f}"
-            print(
-                f"  #{item.step:<2d} [{tag:<22s}]  "
-                f"边际收益=+{item.marginal_benefit_ms:>7.1f}ms  "
-                f"C_total={cost.c_total:>7.1f}  ({score_label})"
+        for s in selection.selected:
+            c = s.candidate
+            cost = s.cost
+            score_tag = (
+                f"ratio={s.score:.2f}"
+                if selection.strict_budget_mode
+                else f"score={s.score:+.1f}"
             )
             print(
-                f"       三维代价: 存储≈{cost.storage_mb:>6.1f}MB | "
-                f"构建≈{cost.c_build:>5.1f}s | 写维护≈{cost.c_maint:>6.1f}ms"
+                f"  #{s.step:<2d} [{_am_label(c):<22s}]  "
+                f"边际收益=+{s.marginal_benefit_ms:7.1f}ms  "
+                f"C_total={cost.c_total:7.1f}  ({score_tag})"
             )
-            print(f"       目标查询: {', '.join(item.target_queries)}")
-            print(f"       推荐理由: {item.reason}")
+            print(
+                f"       三维代价: 存储≈{cost.storage_mb:6.1f}MB | "
+                f"构建≈{cost.c_build:5.1f}s | 写维护≈{cost.c_maint:6.1f}ms"
+            )
+            print(f"       目标查询: {', '.join(s.target_queries)}")
+            print(f"       推荐理由: {s.reason}")
             print(f"       DDL:      {c.ddl}")
 
-    # 3. 跳过候选摘要
     if selection.skipped:
-        print(f"\n[未入选候选: {len(selection.skipped)} 个 (前 {min(8, len(selection.skipped))} 条)]")
-        for cand, why in selection.skipped[:8]:
-            tag = cand.access_method.upper()
-            if cand.opclass:
-                tag += f"/{cand.opclass}"
-            if cand.partial_predicate:
-                tag += "/PARTIAL"
-            print(f"  - [{tag:<20s}] {cand.candidate_id}: {why}")
+        print(f"\n[未入选候选: {len(selection.skipped)} 个 (前 8 条)]")
+        for c, reason in selection.skipped[:8]:
+            print(f"  - [{_am_label(c):<20s}] {c.candidate_id}: {reason}")
 
-    # 4. 可选：展示校准后的全部候选排名
     if show_candidates:
-        _print_phase2_report(
-            queries=queries,
-            candidates=candidates,
-            matrix=matrix,
-            estimates_by_cid=estimates_by_cid,
-            calibration=calibration,
-            topk=topk,
-        )
+        freq_by_qid = {q.qid: max(q.calls, 1) for q in queries}
+        rows = []
+        for c in candidates:
+            ests = estimates_by_cid.get(c.candidate_id, [])
+            tot_raw = sum(e.raw_benefit * freq_by_qid.get(e.qid, 1) for e in ests)
+            tot_corr = sum(e.corrected_benefit * freq_by_qid.get(e.qid, 1) for e in ests)
+            tot_cal = sum(e.calibrated_benefit * freq_by_qid.get(e.qid, 1) for e in ests)
+            qids = [e.qid for e in ests if e.calibrated_benefit > 0]
+            rows.append((tot_cal, tot_corr, tot_raw, c, qids))
+        rows.sort(key=lambda x: x[0], reverse=True)
+        print(f"\n[全部候选收益明细 (Top {min(top_k, len(rows))})]")
+        for i, (tot_cal, tot_corr, tot_raw, c, qids) in enumerate(rows[:top_k], 1):
+            print(
+                f"  {i:2d}. [{_am_label(c):<20s}] cal={tot_cal:8.1f}ms "
+                f"corr={tot_corr:10.1f} raw={tot_raw:10.1f} qids={','.join(qids)} "
+                f"({c.candidate_id})"
+            )
+
+
+def _bundle_to_dict(bundle: RecommendationBundle, elapsed_s: float) -> dict:
+    sel = bundle.selection
+    return {
+        "elapsed_s": round(elapsed_s, 3),
+        "tables": bundle.tables,
+        "num_queries": len(bundle.queries),
+        "num_candidates": len(bundle.candidates),
+        "pruning_ratio": round(bundle.matrix.pruning_ratio, 4),
+        "calibration_delta": (
+            {k: round(v, 6) for k, v in bundle.calibration.delta_by_am.items()}
+            if bundle.calibration is not None
+            else {}
+        ),
+        "summary": {
+            "selected_count": len(sel.selected),
+            "predicted_benefit_ms": round(sel.total_benefit_ms, 2),
+            "predicted_storage_mb": round(sel.total_storage_bytes / (1024 * 1024), 2),
+            "predicted_build_s": round(sel.total_build_time_ms / 1000.0, 2),
+            "predicted_maint_ms": round(sel.total_maint_cost_ms, 2),
+        },
+        "selected_indexes": [
+            {
+                "step": s.step,
+                "candidate_id": s.candidate.candidate_id,
+                "table": s.candidate.table_name,
+                "access_method": s.candidate.access_method,
+                "opclass": s.candidate.opclass,
+                "partial_predicate": s.candidate.partial_predicate,
+                "ddl": s.candidate.ddl,
+                "target_queries": s.target_queries,
+                "marginal_benefit_ms": round(s.marginal_benefit_ms, 2),
+                "storage_mb": round(s.cost.storage_mb, 2),
+                "build_s": round(s.cost.c_build, 2),
+                "maint_ms": round(s.cost.c_maint, 2),
+                "c_total": round(s.cost.c_total, 2),
+                "score": round(s.score, 4),
+                "reason": s.reason,
+            }
+            for s in sel.selected
+        ],
+    }
+
+
+def _write_ddl_file(path: Path, bundle: RecommendationBundle) -> None:
+    lines = [
+        "-- Auto-generated by pg_analyzer heterogeneous index advisor",
+        f"-- Tables: {', '.join(bundle.tables)} | Indexes: {len(bundle.selection.selected)}",
+        "",
+    ]
+    for s in bundle.selection.selected:
+        lines.append(f"-- #{s.step} [{_am_label(s.candidate)}] target={','.join(s.target_queries)} est_size={s.cost.storage_mb:.1f}MB")
+        lines.append(s.candidate.ddl)
+    lines.append("")
+    for t in bundle.tables:
+        lines.append(f"ANALYZE {t};")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# ======================== 子命令: recommend ========================
+
+
+def _load_queries(conn, args: argparse.Namespace):
+    if args.from_pgss:
+        print("[1/6] 从 pg_stat_statements 加载工作负载...")
+        queries = load_workload_from_pgss(conn, table_filter=args.table)
+    else:
+        wl_path = Path(args.workload)
+        print(f"[1/6] 从 SQL 文件加载工作负载: {wl_path}")
+        queries = load_workload_from_sql_file(wl_path)
+    return queries
 
 
 def cmd_recommend(args: argparse.Namespace) -> None:
-    """专利完整 6 步端到端流程：
-    1) 工作负载与统计采集 + AST 提取
-    2) 11 条映射规则候选生成 + what-if 标志
-    3) 四要素语义剪枝与稀疏矩阵 A(i, q)
-    4) What-if / Proxy 分流收益估计
-    5) 访问方法校正 G_t + 多保真度采样校准 δ_t
-    6) 多维代价模型 C_total + 预算约束迭代贪心选择
-    """
-    conn = get_conn()
+    conn = get_conn(args.dsn)
     try:
-        # 1. 加载工作负载
-        if args.from_pgss:
-            print("[1/6] 从 pg_stat_statements 加载工作负载...")
-            queries = load_workload_from_pgss(conn, table_filter=args.table)
-        else:
-            wl_path = Path(args.workload)
-            print(f"[1/6] 从 SQL 文件加载工作负载: {wl_path}")
-            queries = load_workload_from_sql_file(wl_path)
-
+        t0 = time.perf_counter()
+        queries = _load_queries(conn, args)
         if not queries:
             print("  ! 工作负载为空，退出。")
             return
         print(f"  ✓ 加载 {len(queries)} 条查询")
 
-        # 2. 元数据采集 + pglast AST 谓词提取
-        tables = sorted({t for q in queries for t in extract_tables_from_sql(q.sql)})
-        print(f"[2/6] 采集元数据 ({', '.join(tables)}) 并执行 AST 谓词提取...")
-        catalog = load_table_stats(conn, tables)
-        all_preds: List[Predicate] = []
-        preds_by_qid: Dict[str, List[Predicate]] = {}
-        for q in queries:
-            q_preds = extract_predicates(q, catalog)
-            preds_by_qid[q.qid] = q_preds
-            all_preds.extend(q_preds)
-        print(f"  ✓ 共提取 {len(all_preds)} 条结构化谓词/排序/连接访问")
-
-        # 3. 映射规则候选生成 + 稀疏相关性矩阵语义剪枝
-        print("[3/6] 生成异构候选索引并执行四要素语义剪枝...")
-        cap_matrix = {} if args.all_proxy else None
-        gen = CandidateGenerator(capability_matrix=cap_matrix)
-        candidates = gen.generate(all_preds, catalog)
-        matrix = build_relevance_matrix(candidates, queries, preds_by_qid)
-        print(
-            f"  ✓ 生成 {len(candidates)} 个候选索引；"
-            f"剪枝后保留 {matrix.kept_pairs}/{matrix.total_pairs} 个 (候选, 查询) 对"
-        )
-
-        # 4 & 5. 分流估计 + 校正 G_t + 多保真度采样校准 δ_t
-        mode_notes = []
-        if args.ignore_existing:
-            mode_notes.append("隐藏现有物理索引")
-        if args.all_proxy:
-            mode_notes.append("全代理模式/实施例二")
-        note_str = f"（{'，'.join(mode_notes)}）" if mode_notes else ""
-
-        with SampleSandbox(
+        bundle = recommend_indexes(
             conn,
-            catalog=catalog,
+            queries,
+            ignore_existing=args.ignore_existing,
+            all_proxy=args.all_proxy,
+            enable_calibration=not args.no_calibrate,
             sample_percent=args.sample_pct,
-        ) as sandbox:
-            print(f"[4/6] 执行 What-if / Proxy 分流估计与访问方法校正 G_t{note_str}...")
-            proxy_est = TypeAwareProxyEstimator(
-                sandbox=sandbox,
-                catalog=catalog,
-                predicates_by_qid=preds_by_qid,
-            )
-            estimator = HypoPGWhatIfEstimator(
-                conn, catalog=catalog, ignore_existing=args.ignore_existing
-            )
-            estimates_by_cid, _ = estimator.estimate_all(
-                candidates=candidates,
-                queries=queries,
-                matrix=matrix,
-                proxy_estimator=proxy_est,
-            )
-            apply_method_corrections(candidates, estimates_by_cid, catalog, preds_by_qid)
-
-            calibration: Optional[CalibrationResult] = None
-            if not args.no_calibrate:
-                print(
-                    f"[5/6] 多保真度采样校准 (sample={args.sample_pct}%, "
-                    f"top_k={args.calib_topk}/访问方法)..."
-                )
-                calibrator = MultiFidelityCalibrator(conn, sandbox=sandbox, catalog=catalog)
-                calibration = calibrator.calibrate(
-                    candidates=candidates,
-                    queries=queries,
-                    estimates_by_cid=estimates_by_cid,
-                    top_k=args.calib_topk,
-                )
-            else:
-                print("[5/6] 已跳过采样校准 (--no-calibrate)")
-
-        # 6. 多维代价模型 + 迭代贪心选择
-        print("[6/6] 构建多维代价模型并执行预算约束贪心选择...")
-        write_profiles = build_write_profiles(
-            conn=conn,
-            tables=tables,
-            preset=args.write_profile,
+            calib_top_k=args.calib_topk,
+            storage_budget_mb=args.budget_mb,
+            max_indexes=args.max_indexes,
+            write_profile=args.write_profile,
             lambda_ins=args.lambda_ins,
             lambda_upd=args.lambda_upd,
             lambda_del=args.lambda_del,
-        )
-        costs_by_cid = estimate_multidim_costs(
-            candidates=candidates,
-            estimates_by_cid=estimates_by_cid,
-            calibration=calibration,
-            catalog=catalog,
-            write_profiles=write_profiles,
             alpha=args.alpha,
             beta=args.beta,
             gamma=args.gamma,
+            verbose=True,
         )
-        selector = GreedyIndexSelector(
-            whatif_estimator=None if args.all_proxy else estimator,
-        )
-        selection = selector.select(
-            candidates=candidates,
-            queries=queries,
-            matrix=matrix,
-            estimates_by_cid=estimates_by_cid,
-            costs_by_cid=costs_by_cid,
-            storage_budget_mb=args.budget_mb,
-            max_indexes=args.max_indexes,
-        )
-
-        _print_phase3_report(
-            queries=queries,
-            candidates=candidates,
-            matrix=matrix,
-            estimates_by_cid=estimates_by_cid,
-            calibration=calibration,
-            costs_by_cid=costs_by_cid,
-            selection=selection,
-            write_profiles=write_profiles,
-            topk=args.topk,
+        elapsed_s = time.perf_counter() - t0
+        _print_recommendation_report(
+            bundle,
             show_candidates=args.show_candidates,
+            top_k=args.topk,
         )
+        print(f"\n推荐总耗时: {elapsed_s:.2f}s")
+
+        if args.output_ddl:
+            out_path = Path(args.output_ddl)
+            _write_ddl_file(out_path, bundle)
+            print(f"已导出推荐 DDL 至: {out_path}")
+
+        if args.apply and bundle.selection.selected:
+            print(f"\n正在目标库真实创建 {len(bundle.selection.selected)} 个推荐索引...")
+            conn.rollback()
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                for s in bundle.selection.selected:
+                    tb0 = time.perf_counter()
+                    cur.execute(s.candidate.ddl)
+                    print(f"  ✓ {s.candidate.candidate_id} ({time.perf_counter() - tb0:.2f}s)")
+                for t in bundle.tables:
+                    cur.execute(f"ANALYZE {t}")
+            print("  ✓ 全部索引创建并 ANALYZE 完成。")
+
+        if args.json_out:
+            jp = Path(args.json_out)
+            jp.parent.mkdir(parents=True, exist_ok=True)
+            jp.write_text(
+                json.dumps(_bundle_to_dict(bundle, elapsed_s), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            print(f"已导出 JSON 报告至: {jp}")
     finally:
         conn.close()
 
 
-def cmd_analyze(args: argparse.Namespace) -> None:
-    """仅根据当前 pg_stat_statements 做分析。"""
-    conn = get_conn()
+# ======================== 子命令: evaluate (评测中心一键验收) ========================
+
+
+def _collect_scan_nodes(plan: dict, out: List[str]) -> None:
+    nt = plan.get("Node Type", "")
+    if "Scan" in nt:
+        idx = plan.get("Index Name")
+        out.append(f"{nt}({idx})" if idx else nt)
+    for ch in plan.get("Plans", []) or []:
+        _collect_scan_nodes(ch, out)
+
+
+def _benchmark_queries(cur, queries, repeats: int = 3) -> Dict[str, dict]:
+    results: Dict[str, dict] = {}
+    for q in queries:
+        cur.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + q.sql)
+        cur.fetchone()
+        runs: List[float] = []
+        scans: List[str] = []
+        actual_rows = 0
+        for _ in range(repeats):
+            cur.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + q.sql)
+            pj = cur.fetchone()[0][0]
+            runs.append(float(pj["Execution Time"]))
+            actual_rows = int(pj["Plan"].get("Actual Rows", 0))
+            if not scans:
+                _collect_scan_nodes(pj["Plan"], scans)
+        results[q.qid] = {
+            "median_ms": statistics.median(runs),
+            "runs_ms": runs,
+            "rows": actual_rows,
+            "scans": ", ".join(dict.fromkeys(scans)),
+        }
+    return results
+
+
+def cmd_evaluate(args: argparse.Namespace) -> None:
+    """端到端实测验收：基线延迟 -> 自动推荐 -> 真实建索引 -> 建后延迟 & 阈值校验。"""
+    wl_path = Path(args.workload)
+    queries = load_workload_from_sql_file(wl_path)
+    if not queries:
+        print("! 工作负载为空，退出。")
+        sys.exit(1)
+
+    tables = sorted({t for q in queries for t in extract_tables_from_sql(q.sql)})
+    conn_eval = get_conn(args.dsn)
+    conn_eval.autocommit = True
+    cur = conn_eval.cursor()
+
     try:
-        _apply_schema(conn)
-        run_analyze(conn, args.topk)
+        if args.drop_existing:
+            print(f"[0/4] 清理目标表已有非主键索引 ({', '.join(tables)})...")
+            for t in tables:
+                cur.execute(
+                    """
+                    SELECT i.relname
+                    FROM pg_index ix
+                    JOIN pg_class t ON t.oid = ix.indrelid
+                    JOIN pg_class i ON i.oid = ix.indexrelid
+                    WHERE t.relname = %s AND NOT ix.indisprimary
+                    """,
+                    (t,),
+                )
+                for (idx_name,) in cur.fetchall():
+                    cur.execute(f"DROP INDEX IF EXISTS {idx_name}")
+
+        print(f"[1/4] 测量建索引前基线 ({len(queries)} 条查询, 1 次预热 + {args.repeats} 次取中位数)...")
+        t_b0 = time.perf_counter()
+        base_res = _benchmark_queries(cur, queries, repeats=args.repeats)
+        base_total = sum(r["median_ms"] for r in base_res.values())
+        print(f"  ✓ 基线完成 ({time.perf_counter() - t_b0:.1f}s) | 总中位延迟 = {base_total:.1f} ms")
+
+        print(f"[2/4] 运行 6 步异构索引推荐 (sample={args.sample_pct}%, write={args.write_profile})...")
+        t_r0 = time.perf_counter()
+        conn_rec = get_conn(args.dsn)
+        try:
+            bundle = recommend_indexes(
+                conn_rec,
+                queries,
+                ignore_existing=False,
+                all_proxy=args.all_proxy,
+                enable_calibration=not args.no_calibrate,
+                sample_percent=args.sample_pct,
+                calib_top_k=args.calib_topk,
+                storage_budget_mb=args.budget_mb,
+                max_indexes=args.max_indexes,
+                write_profile=args.write_profile,
+                alpha=args.alpha,
+                beta=args.beta,
+                gamma=args.gamma,
+                verbose=False,
+            )
+        finally:
+            conn_rec.close()
+        rec_elapsed = time.perf_counter() - t_r0
+        sel = bundle.selection
+        print(
+            f"  ✓ 推荐完成 ({rec_elapsed:.2f}s) | 选中 {len(sel.selected)} 个异构索引 | "
+            f"预测体量 {sel.total_storage_bytes / (1024 * 1024):.1f} MB"
+        )
+
+        print(f"[3/4] 真实物化 {len(sel.selected)} 个推荐索引并执行 ANALYZE...")
+        idx_build_details = []
+        total_build_s = 0.0
+        total_actual_bytes = 0
+        for s in sel.selected:
+            c = s.candidate
+            tb0 = time.perf_counter()
+            cur.execute(c.ddl)
+            dt = time.perf_counter() - tb0
+            total_build_s += dt
+            cur.execute("SELECT pg_relation_size(%s)", (c.candidate_id,))
+            sz = int(cur.fetchone()[0])
+            total_actual_bytes += sz
+            idx_build_details.append({
+                "index_name": c.candidate_id,
+                "access_method": _am_label(c),
+                "actual_size_mb": round(sz / (1024 * 1024), 2),
+                "actual_build_s": round(dt, 2),
+                "ddl": c.ddl,
+            })
+        for t in tables:
+            cur.execute(f"ANALYZE {t}")
+        actual_total_mb = total_actual_bytes / (1024 * 1024)
+        print(f"  ✓ 物化完成 | 实际总构建 {total_build_s:.1f}s | 实际总存储 {actual_total_mb:.1f} MB")
+
+        print(f"[4/4] 测量建索引后真实执行延迟 ({len(queries)} 条查询, 阈值 < {args.threshold_ms:.0f} ms)...")
+        opt_res = _benchmark_queries(cur, queries, repeats=args.repeats)
+        opt_total = sum(r["median_ms"] for r in opt_res.values())
+
+        print("\n" + "=" * 96)
+        print(f"  端到端验收对比报告 (阈值: 单查询中位延迟 < {args.threshold_ms:.0f} ms)")
+        print("=" * 96)
+        print(
+            f"{'QID':<5s} | {'基线(ms)':>9s} | {'优化后(ms)':>10s} | "
+            f"{'加速比':>9s} | {'达标':<4s} | {'实际执行扫描路径'}"
+        )
+        print("-" * 96)
+
+        passed_cnt = 0
+        hit_cnt = 0
+        max_opt_ms = 0.0
+        query_rows = []
+        for q in queries:
+            b_ms = base_res[q.qid]["median_ms"]
+            o_ms = opt_res[q.qid]["median_ms"]
+            max_opt_ms = max(max_opt_ms, o_ms)
+            sp = b_ms / max(o_ms, 0.001)
+            ok = o_ms < args.threshold_ms
+            if ok:
+                passed_cnt += 1
+            scans = opt_res[q.qid]["scans"]
+            if "Index" in scans:
+                hit_cnt += 1
+            print(
+                f"{q.qid:<5s} | {b_ms:9.2f} | {o_ms:10.2f} | "
+                f"{sp:8.1f}x | {'PASS' if ok else 'FAIL':<4s} | {scans}"
+            )
+            query_rows.append({
+                "qid": q.qid,
+                "baseline_ms": round(b_ms, 3),
+                "optimized_ms": round(o_ms, 3),
+                "speedup": round(sp, 2),
+                "passed": ok,
+                "rows": opt_res[q.qid]["rows"],
+                "scans": scans,
+            })
+
+        all_passed = passed_cnt == len(queries)
+        print("-" * 96)
+        print(
+            f"总中位延迟: {base_total:.1f} ms -> {opt_total:.1f} ms "
+            f"(总体加速 {base_total / max(opt_total, 0.01):.2f}x) | "
+            f"最大单查询延迟: {max_opt_ms:.2f} ms"
+        )
+        print(
+            f"索引命中率: {hit_cnt}/{len(queries)} | "
+            f"推荐耗时: {rec_elapsed:.2f}s | 构建耗时: {total_build_s:.1f}s | "
+            f"索引总空间: {actual_total_mb:.1f} MB"
+        )
+        print(
+            f"验收结论: {'PASS' if all_passed else 'FAIL'} "
+            f"({passed_cnt}/{len(queries)} 条查询中位延迟 < {args.threshold_ms:.0f} ms)"
+        )
+
+        if args.json_out:
+            report = {
+                "passed": all_passed,
+                "threshold_ms": args.threshold_ms,
+                "passed_queries": passed_cnt,
+                "total_queries": len(queries),
+                "baseline_total_ms": round(base_total, 2),
+                "optimized_total_ms": round(opt_total, 2),
+                "overall_speedup": round(base_total / max(opt_total, 0.01), 2),
+                "max_query_ms": round(max_opt_ms, 2),
+                "index_hit_queries": hit_cnt,
+                "recommend_elapsed_s": round(rec_elapsed, 2),
+                "actual_build_s": round(total_build_s, 2),
+                "actual_storage_mb": round(actual_total_mb, 2),
+                "indexes": idx_build_details,
+                "queries": query_rows,
+            }
+            jp = Path(args.json_out)
+            jp.parent.mkdir(parents=True, exist_ok=True)
+            jp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(f"已导出验收 JSON 报告至: {jp}")
+
+        if not all_passed:
+            sys.exit(1)
     finally:
-        conn.close()
+        conn_eval.close()
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="PostgreSQL 复合类型自适应索引推荐系统"
-    )
-    sub = parser.add_subparsers(dest="command", required=True)
+# ======================== CLI 参数注册 ========================
 
-    p_demo = sub.add_parser(
-        "demo",
-        help="在已有 materials_bench_v3 上跑 v3 workload 并输出索引推荐",
-    )
-    p_demo.add_argument(
-        "--topk",
-        type=int,
-        default=10,
-        help="输出前 K 条 hotspot / decision（默认 10）",
-    )
-    p_demo.add_argument(
-        "--repeats",
-        type=int,
-        default=1,
-        help="每条 workload 查询执行次数（默认 1）",
-    )
-    p_demo.set_defaults(func=cmd_demo)
 
-    p_analyze = sub.add_parser("analyze", help="仅分析已有 pg_stat_statements")
-    p_analyze.add_argument(
-        "--topk",
-        type=int,
-        default=10,
-        help="输出前 K 条 hotspot / decision（默认 10）",
+def _add_common_recommend_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--dsn",
+        type=str,
+        default=None,
+        help="PostgreSQL 连接串（优先覆盖环境变量 PG_DSN 与默认配置）",
     )
-    p_analyze.set_defaults(func=cmd_analyze)
-
-    default_wl = str(
-        Path(__file__).resolve().parent / "benchmark" / "materials_bench_workload_selected.sql"
-    )
-    p_rec = sub.add_parser(
-        "recommend",
-        help="异构索引自动推荐 (Steps 1~6)：AST 提取 + 映射规则 + 语义剪枝 + 分流估计 + 采样校准 + 多维代价贪心选择",
-    )
-    p_rec.add_argument(
+    parser.add_argument(
         "--workload",
-        default=default_wl,
+        type=str,
+        default=str(DEFAULT_WORKLOAD_PATH),
         help="工作负载 SQL 文件路径（默认 benchmark/materials_bench_workload_selected.sql）",
     )
-    p_rec.add_argument(
-        "--from-pgss",
-        action="store_true",
-        help="从 pg_stat_statements 读取工作负载而非 SQL 文件",
-    )
-    p_rec.add_argument(
-        "--table",
-        default=None,
-        help="配合 --from-pgss 使用，只保留包含该表名的查询",
-    )
-    p_rec.add_argument(
-        "--ignore-existing",
-        action="store_true",
-        help="通过 hypopg_hide_index 在当前会话隐藏表上已有物理索引（不修改库）",
-    )
-    p_rec.add_argument(
+    parser.add_argument(
         "--all-proxy",
         action="store_true",
-        help="全代理模式（实施例二）：不依赖 What-if，所有访问方法统一走代理估计与采样校准",
+        help="全代理模式：不依赖 HypoPG，所有访问方法统一走代理估计与采样校准",
     )
-    p_rec.add_argument(
+    parser.add_argument(
         "--no-calibrate",
         action="store_true",
         help="跳过采样表真实物化校准（仅运行代理估计与访问方法校正 G_t）",
     )
-    p_rec.add_argument(
+    parser.add_argument(
         "--sample-pct",
         type=float,
         default=Config.Calibration.SAMPLE_PERCENT,
-        help="临时采样表抽样百分比（默认 1.0%%）",
+        help="临时采样表抽样百分比（默认 1.0%%；百万表建议 5.0%%）",
     )
-    p_rec.add_argument(
+    parser.add_argument(
         "--calib-topk",
         type=int,
         default=Config.Calibration.CALIBRATION_TOP_K,
-        help="每种访问方法抽取物化校准的候选数量 top-k（默认 2）",
+        help="每种访问方法抽取物化校准的代表候选数 top-k（默认 2）",
     )
-    p_rec.add_argument(
+    parser.add_argument(
         "--budget-mb",
         type=float,
         default=None,
-        help="索引存储预算上限 (MB)；指定时启用严格预算比值评分 Score_ratio",
+        help="索引存储预算上限 (MB)；指定时启用性价比评分 Score_ratio",
     )
-    p_rec.add_argument(
+    parser.add_argument(
         "--max-indexes",
         type=int,
         default=None,
         help="最大推荐索引数量上限",
     )
-    p_rec.add_argument(
+    parser.add_argument(
         "--write-profile",
-        choices=list(Config.Selection.WRITE_PRESETS.keys()),
+        type=str,
+        choices=["read-heavy", "balanced", "write-heavy"],
         default=None,
-        help="写负载场景预设（read-heavy / balanced / write-heavy）；默认读取 pg_stat_user_tables",
+        help="写负载场景预设（read-heavy / balanced / write-heavy）；省略时读取 pg_stat_user_tables",
+    )
+    parser.add_argument("--alpha", type=float, default=Config.Selection.ALPHA_STORAGE, help="存储代价权重 α")
+    parser.add_argument("--beta", type=float, default=Config.Selection.BETA_BUILD, help="构建代价权重 β")
+    parser.add_argument("--gamma", type=float, default=Config.Selection.GAMMA_MAINT, help="写维护代价权重 γ")
+    parser.add_argument("--json-out", type=str, default=None, help="导出结构化 JSON 报告路径")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="PostgreSQL 复杂数据类型异构索引自动推荐系统"
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_rec = sub.add_parser("recommend", help="运行 6 步异构索引推荐闭环")
+    _add_common_recommend_args(p_rec)
+    p_rec.add_argument("--from-pgss", action="store_true", help="从 pg_stat_statements 读取工作负载")
+    p_rec.add_argument("--table", type=str, default=None, help="配合 --from-pgss 使用，按表名过滤")
+    p_rec.add_argument(
+        "--ignore-existing",
+        action="store_true",
+        help="通过 hypopg_hide_index 在当前会话隐藏已有物理索引（不修改库）",
     )
     p_rec.add_argument("--lambda-ins", type=float, default=None, help="自定义评估周期 INSERT 行数")
     p_rec.add_argument("--lambda-upd", type=float, default=None, help="自定义评估周期 UPDATE 行数")
     p_rec.add_argument("--lambda-del", type=float, default=None, help="自定义评估周期 DELETE 行数")
-    p_rec.add_argument(
-        "--alpha",
-        type=float,
-        default=Config.Selection.ALPHA_STORAGE,
-        help=f"存储代价权重 α（默认 {Config.Selection.ALPHA_STORAGE}）",
-    )
-    p_rec.add_argument(
-        "--beta",
-        type=float,
-        default=Config.Selection.BETA_BUILD,
-        help=f"构建代价权重 β（默认 {Config.Selection.BETA_BUILD}）",
-    )
-    p_rec.add_argument(
-        "--gamma",
-        type=float,
-        default=Config.Selection.GAMMA_MAINT,
-        help=f"写维护代价权重 γ（默认 {Config.Selection.GAMMA_MAINT}）",
-    )
-    p_rec.add_argument(
-        "--show-candidates",
-        action="store_true",
-        help="额外打印全部候选的校准收益排名表",
-    )
-    p_rec.add_argument(
-        "--topk",
-        type=int,
-        default=30,
-        help="配合 --show-candidates 使用，最多展示的候选数（默认 30）",
-    )
+    p_rec.add_argument("--output-ddl", type=str, default=None, help="将推荐出的 CREATE INDEX DDL 写入 SQL 文件")
+    p_rec.add_argument("--apply", action="store_true", help="在目标库直接执行推荐出的 CREATE INDEX 并 ANALYZE")
+    p_rec.add_argument("--show-candidates", action="store_true", help="额外打印全部候选收益排名明细")
+    p_rec.add_argument("--topk", type=int, default=30, help="配合 --show-candidates 最多展示候选数")
     p_rec.set_defaults(func=cmd_recommend)
+
+    p_eval = sub.add_parser("evaluate", help="端到端实测验收（基线 -> 推荐并建索引 -> 延迟实测与阈值校验）")
+    _add_common_recommend_args(p_eval)
+    p_eval.add_argument("--repeats", type=int, default=3, help="每条查询正式测量次数，取中位数（默认 3）")
+    p_eval.add_argument("--threshold-ms", type=float, default=1000.0, help="单查询中位延迟验收阈值 ms（默认 1000.0）")
+    p_eval.add_argument(
+        "--drop-existing",
+        action="store_true",
+        help="评测前先清理目标表上的已有非主键索引，以测量纯无索引基线",
+    )
+    p_eval.set_defaults(func=cmd_evaluate)
 
     args = parser.parse_args()
     args.func(args)
