@@ -11,6 +11,7 @@ def fetch_query_stats(conn) -> List[QueryStat]:
         FROM pg_stat_statements
         WHERE query ILIKE 'select%'
            OR query ~* '^[[:space:]]*/\\*.*\\*/[[:space:]]*select'
+           OR query ILIKE 'explain%select%'
         ORDER BY total_exec_time DESC;
     """
     out: List[QueryStat] = []

@@ -1,7 +1,9 @@
-"""估计 JSONB 字段在现有数据中的出现率。
+"""估计字段在数据中的出现率。
 
-- 小表（行数 < SMALL_TABLE_THRESHOLD）：全表扫描，得到精确值
-- 大表：TABLESAMPLE SYSTEM (PRESENCE_SAMPLE_PERCENT) 采样估计
+改造后的逻辑：
+- 复合类型字段一定存在，presence_rate = 1 - null_frac（从 pg_stats 获取）
+- JSONB 字段保留采样逻辑作为兜底
+- 优先使用 pg_stats 中的统计信息，减少采样开销
 
 表名与列名使用 psycopg2.sql.Identifier 做安全 quoting，避免注入风险。
 """
@@ -40,13 +42,61 @@ def _get_row_count(conn, table_name: str) -> int:
     return int(row[0]) if row and row[0] is not None else 0
 
 
+def _get_null_frac_from_pg_stats(conn, table_name: str, column_name: str) -> Optional[float]:
+    """从 pg_stats 获取列的 null_frac。
+
+    适用于复合类型的顶层列——复合类型字段一定存在（non-null 就有所有子字段），
+    因此 presence_rate = 1 - null_frac。
+    """
+    with conn.cursor() as cur:
+        try:
+            cur.execute(
+                """
+                SELECT null_frac
+                FROM pg_stats
+                WHERE tablename = %s AND attname = %s
+                LIMIT 1;
+                """,
+                (table_name, column_name),
+            )
+            row = cur.fetchone()
+        except Exception:
+            conn.rollback()
+            return None
+    if row is None or row[0] is None:
+        return None
+    return float(row[0])
+
+
 def estimate_presence_rate(
     conn,
     table_name: str,
     base_column: str,
     field_path: str,
 ) -> float:
-    """返回字段在 JSONB 中的出现比率（0.0 ~ 1.0）。"""
+    """返回字段在数据中的出现比率（0.0 ~ 1.0）。
+
+    策略：
+    1. 优先从 pg_stats 获取基础列的 null_frac → presence = 1 - null_frac
+       （复合类型字段只要列非 NULL，子字段就一定存在）
+    2. 如果 pg_stats 没数据，回退到 JSONB 采样逻辑
+    """
+    # 策略 1：pg_stats（适合复合类型，也适合 JSONB 列）
+    null_frac = _get_null_frac_from_pg_stats(conn, table_name, base_column)
+    if null_frac is not None:
+        return 1.0 - null_frac
+
+    # 策略 2：JSONB 采样（兜底）
+    return _estimate_presence_by_jsonb_sampling(conn, table_name, base_column, field_path)
+
+
+def _estimate_presence_by_jsonb_sampling(
+    conn,
+    table_name: str,
+    base_column: str,
+    field_path: str,
+) -> float:
+    """通过 jsonb_path_exists 采样估计 JSONB 字段出现率（原有逻辑，作为兜底）。"""
     json_path = _field_path_to_jsonpath(field_path)
     row_count = _get_row_count(conn, table_name)
 
@@ -70,7 +120,7 @@ def estimate_presence_rate(
         ).format(tbl=ident_table, col=ident_col)
         params = (json_path,)
     else:
-        # 大表采样：TABLESAMPLE SYSTEM 不支持通过参数传 percent，只能用 literal 拼接
+        # 大表采样
         query = sql.SQL(
             """
             SELECT
@@ -92,7 +142,7 @@ def estimate_presence_rate(
             cur.execute(query, params)
             result = cur.fetchone()
         except Exception:
-            # 表/列不存在、JSONB 列类型不匹配等，视为出现率 0
+            # 表/列不存在、类型不匹配等，视为出现率 0
             conn.rollback()
             return 0.0
 

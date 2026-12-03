@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS hotspot_fields (
     last_seen TIMESTAMP DEFAULT NOW()
 );
 
--- Cost Model 决策结果
+-- Cost Model 决策结果（含索引推荐）
 CREATE TABLE IF NOT EXISTS field_decisions (
     id SERIAL PRIMARY KEY,
     table_name TEXT,
@@ -47,8 +47,14 @@ CREATE TABLE IF NOT EXISTS field_decisions (
     net_benefit DOUBLE PRECISION,
 
     -- 输出
-    decision TEXT,
+    decision TEXT,              -- "create_index" / "skip"
     reason TEXT,
+
+    -- 索引推荐
+    index_type TEXT,            -- btree / gin / gist / hash / brin
+    operator TEXT,             -- 主要操作符
+    field_type TEXT,           -- 字段静态类型
+    ddl TEXT,                  -- CREATE INDEX DDL 语句
 
     decided_at TIMESTAMP DEFAULT NOW()
 );
